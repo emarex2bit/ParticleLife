@@ -1,0 +1,151 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel Forces
+#pragma kernel SpatialLookup
+
+#include "./SpatialHash.hlsl"
+
+static const int NumThreads = 1024;
+
+struct PointsForGPU
+{
+    float2 position;
+    float2 velocity;
+    int type;
+};
+
+RWStructuredBuffer<PointsForGPU> buffer;
+
+RWStructuredBuffer<float2> positions;
+
+StructuredBuffer<float> matrixR;
+
+
+
+RWStructuredBuffer<uint3> SpatialIndices; // used for spatial hashing
+RWStructuredBuffer<uint> SpatialOffsets; // used for spatial hashing
+
+float bPoint;
+
+float m0;
+
+float deltaTime;
+
+float boundX;
+
+float boundY;
+
+uint nTypes;
+
+uint nPoints;
+
+float scale;
+
+
+
+
+
+float EvaluateForce(float dist, float repulsionCoefficient = 1)
+{
+
+    if (dist <= bPoint)
+    {
+        return m0 * dist - 1.0;
+    }
+    else if (dist < 1.0)
+    {
+        return repulsionCoefficient * (1.0 - (abs(2.0 * dist - 1.0 - bPoint) / (1.0 - bPoint)));
+    }
+    else
+    {
+        return 0.0;
+    }
+
+}
+
+[numthreads(NumThreads, 1, 1)]
+void SpatialLookup(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= nPoints)
+        return;
+
+	// Reset offsets
+    SpatialOffsets[id.x] = nPoints;
+	// Update index buffer
+    uint index = id.x;
+    int2 cellCoord = GetCell2D(buffer[id.x].position, scale);
+    uint hash = HashCell2D(cellCoord);
+    uint key = KeyFromHash(hash, nPoints);
+    SpatialIndices[id.x] = uint3(index, hash, key);
+
+}
+
+[numthreads(NumThreads, 1, 1)]
+void Forces(uint3 id : SV_DispatchThreadID)
+{
+    PointsForGPU p = buffer[id.x];
+    int2 originCell = GetCell2D(p.position, scale);
+    
+    float radius = scale * scale;
+
+    float2 direction = float2(0.0, 0.0);
+    
+    for (int i = 0; i < 9; i++)
+    {
+        uint hash = HashCell2D(originCell + offsets2D[i]);
+        uint key = KeyFromHash(hash, nPoints);
+        uint currIndex = SpatialOffsets[key];
+
+        while (currIndex < nPoints)
+        {
+            uint3 indexData = SpatialIndices[currIndex];
+            currIndex++;
+			// Exit if no longer looking at correct bin
+            if (indexData[2] != key)
+                break;
+			// Skip if hash does not match
+            if (indexData[1] != hash)
+                continue;
+
+            uint neighbourIndex = indexData[0];
+            float2 neighbourPos = buffer[neighbourIndex].position;
+            float2 offsetToNeighbour = neighbourPos - p.position;
+            float sqrDstToNeighbour = dot(offsetToNeighbour, offsetToNeighbour);
+
+			// Skip if not within radius
+            if (sqrDstToNeighbour > radius || sqrDstToNeighbour < 0.000001)
+                continue;
+            float dst = sqrt(sqrDstToNeighbour);
+			    // Calculate density and near density
+            direction += EvaluateForce(dst / scale, matrixR[p.type + buffer[neighbourIndex].type * nTypes]) * (normalize(buffer[neighbourIndex].position - p.position)) / scale;
+        }
+    }
+    
+    p.velocity = pow(0.5, deltaTime / 0.05) * p.velocity + direction * deltaTime;
+    p.position = p.position + p.velocity * deltaTime;
+    if (p.position.y > boundY)
+    {
+        p.position.y = -boundY;
+
+    }else
+    
+    if (p.position.y < -boundY)
+    {
+        p.position.y = boundY;
+    }
+
+    if (p.position.x > boundX)
+    {
+        p.position.x = -boundX;
+    }else
+    
+    if (p.position.x < -boundX)
+    {
+        p.position.x = boundX;
+    }
+
+    buffer[id.x] = p;
+    positions[id.x] = p.position;
+    
+
+
+}
